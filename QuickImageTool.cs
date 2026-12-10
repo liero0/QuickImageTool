@@ -20,6 +20,20 @@ namespace QuickImageTool
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
+        private sealed class BufferedPictureBox : PictureBox
+        {
+            public BufferedPictureBox()
+            {
+                this.DoubleBuffered = true;
+                this.SetStyle(
+                    ControlStyles.AllPaintingInWmPaint |
+                    ControlStyles.UserPaint |
+                    ControlStyles.OptimizedDoubleBuffer,
+                    true);
+                this.UpdateStyles();
+            }
+        }
+
         private const int MaxUndoSteps = 10;
 
         private enum IconKind
@@ -50,6 +64,8 @@ namespace QuickImageTool
 
         // Core Image & Bounded Undo Stacks
         private Bitmap currentImage;
+        private Bitmap scaledDisplayCache;
+        private bool displayCacheDirty = true;
         private List<Bitmap> undoList = new List<Bitmap>();
         private List<ViewState> viewUndoList = new List<ViewState>();
         private List<Image> toolbarIcons = new List<Image>();
@@ -58,7 +74,7 @@ namespace QuickImageTool
 
         // UI Controls
         private Panel toolPanel;
-        private PictureBox canvas;
+        private BufferedPictureBox canvas;
         private Panel canvasContainer;
         private Label lblStatus;
 
@@ -85,6 +101,7 @@ namespace QuickImageTool
         private Button btnFit;
         private bool fitToWindow = true;
         private double zoomFactor = 1.0;
+        private bool isUpdatingZoomSlider = false;
 
         // Mouse Interaction State
         private bool isPanning = false;
@@ -92,9 +109,12 @@ namespace QuickImageTool
         private int panStartScrollX;
         private int panStartScrollY;
         private bool didPanMove = false;
+        private int lastPanMoveTick = 0;
 
         private bool isDrawing = false;
         private Point lastImagePos;
+        private Graphics activeDrawGraphics;
+        private Pen activeDrawPen;
 
         private bool isCroppingDrag = false;
         private bool didCropDragMove = false;
@@ -110,6 +130,8 @@ namespace QuickImageTool
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            EndActiveStroke();
+            ClearDisplayCache();
             foreach (Image img in toolbarIcons)
             {
                 try { img.Dispose(); } catch { }
@@ -120,6 +142,31 @@ namespace QuickImageTool
                 try { buttonToolTip.Dispose(); } catch { }
             }
             base.OnFormClosed(e);
+        }
+
+        private void ClearDisplayCache()
+        {
+            if (scaledDisplayCache != null)
+            {
+                try { scaledDisplayCache.Dispose(); } catch { }
+                scaledDisplayCache = null;
+            }
+            displayCacheDirty = true;
+        }
+
+        private void EndActiveStroke()
+        {
+            isDrawing = false;
+            if (activeDrawPen != null)
+            {
+                try { activeDrawPen.Dispose(); } catch { }
+                activeDrawPen = null;
+            }
+            if (activeDrawGraphics != null)
+            {
+                try { activeDrawGraphics.Dispose(); } catch { }
+                activeDrawGraphics = null;
+            }
         }
 
         private Icon LoadApplicationIcon()
@@ -349,7 +396,7 @@ namespace QuickImageTool
             int yText = 13;
 
             // 0. Compact Icon-Only File, Clipboard & Undo Buttons
-            CreateButton("", "New Blank Image", IconKind.New, x, yCtrl - 1, 26, 26, (s, e) => CreateBlankImage(800, 600));
+            CreateButton("", "New Blank Image (Ctrl+N)", IconKind.New, x, yCtrl - 1, 26, 26, (s, e) => CreateBlankImage(800, 600));
             x += 29;
             CreateButton("", "Open Image (Ctrl+O)", IconKind.Open, x, yCtrl - 1, 26, 26, (s, e) => OpenImage());
             x += 29;
@@ -365,7 +412,7 @@ namespace QuickImageTool
             AddSeparator(x - 4);
             x += 4;
 
-            // 1. Mode Selection (generous allowance for radio glyph + label)
+            // 1. Mode Selection
             int rbCropW = MeasureLabelWidth("Crop", uiFont, 28);
             rbCrop = new RadioButton { Text = "Crop", Location = new Point(x, yText - 2), Width = rbCropW, Height = 22, Checked = true };
             rbCrop.CheckedChanged += (s, e) => { if (rbCrop.Checked) SetMode(ToolMode.Crop); };
@@ -468,10 +515,10 @@ namespace QuickImageTool
             canvasContainer.Resize += (s, e) => UpdateCanvasLayout();
             canvasContainer.MouseWheel += CanvasArea_MouseWheel;
 
-            canvas = new PictureBox
+            canvas = new BufferedPictureBox
             {
                 Location = new Point(0, 0),
-                SizeMode = PictureBoxSizeMode.Zoom,
+                SizeMode = PictureBoxSizeMode.Normal,
                 Cursor = Cursors.Default
             };
 
@@ -490,6 +537,15 @@ namespace QuickImageTool
 
             this.KeyDown += MainForm_KeyDown;
             SetMode(ToolMode.Crop);
+        }
+
+        private void SetZoomSliderValue(int pct)
+        {
+            int clamped = Math.Max(tbZoom.Minimum, Math.Min(tbZoom.Maximum, pct));
+            if (tbZoom.Value == clamped) return;
+            isUpdatingZoomSlider = true;
+            tbZoom.Value = clamped;
+            isUpdatingZoomSlider = false;
         }
 
         private Button CreateButton(string text, string tooltip, IconKind? iconKind, int x, int y, int width, int height, EventHandler onClick)
@@ -567,10 +623,73 @@ namespace QuickImageTool
         {
             Bitmap old = currentImage;
             currentImage = replacement;
-            canvas.Image = currentImage;
+            ClearDisplayCache();
             if (disposeOld && old != null && !Object.ReferenceEquals(old, replacement))
             {
                 try { old.Dispose(); } catch { }
+            }
+        }
+
+        private void EnsureDisplayCache(int dispW, int dispH)
+        {
+            if (!IsBitmapValid(currentImage) || dispW <= 0 || dispH <= 0) return;
+
+            if (!displayCacheDirty &&
+                scaledDisplayCache != null &&
+                scaledDisplayCache.Width == dispW &&
+                scaledDisplayCache.Height == dispH)
+            {
+                return;
+            }
+
+            Bitmap nextCache = new Bitmap(dispW, dispH, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(nextCache))
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.InterpolationMode = (zoomFactor < 1.0)
+                    ? InterpolationMode.Bilinear
+                    : InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.DrawImage(currentImage, 0, 0, dispW, dispH);
+            }
+
+            if (scaledDisplayCache != null)
+            {
+                try { scaledDisplayCache.Dispose(); } catch { }
+            }
+            scaledDisplayCache = nextCache;
+            displayCacheDirty = false;
+        }
+
+        private void UpdateDisplayCacheRegion(Rectangle imgBounds, int extraPaddingPx = 4)
+        {
+            if (!IsBitmapValid(currentImage) || scaledDisplayCache == null || displayCacheDirty) return;
+
+            Rectangle clipped = Rectangle.Intersect(imgBounds, new Rectangle(0, 0, currentImage.Width, currentImage.Height));
+            if (clipped.Width <= 0 || clipped.Height <= 0) return;
+
+            Rectangle disp = ImageToCanvas(clipped);
+            disp.Inflate(extraPaddingPx, extraPaddingPx);
+            disp.Intersect(new Rectangle(0, 0, scaledDisplayCache.Width, scaledDisplayCache.Height));
+            if (disp.Width <= 0 || disp.Height <= 0) return;
+
+            double sx = (double)currentImage.Width / scaledDisplayCache.Width;
+            double sy = (double)currentImage.Height / scaledDisplayCache.Height;
+            RectangleF srcRect = new RectangleF(
+                (float)(disp.X * sx),
+                (float)(disp.Y * sy),
+                (float)(disp.Width * sx),
+                (float)(disp.Height * sy)
+            );
+
+            using (Graphics g = Graphics.FromImage(scaledDisplayCache))
+            {
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.InterpolationMode = (zoomFactor < 1.0)
+                    ? InterpolationMode.Bilinear
+                    : InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.DrawImage(currentImage, disp, srcRect, GraphicsUnit.Pixel);
             }
         }
 
@@ -630,6 +749,14 @@ namespace QuickImageTool
             {
                 this.Close();
                 return true;
+            }
+            else if (keyData == (Keys.Control | Keys.N))
+            {
+                if (!editingNumber)
+                {
+                    CreateBlankImage(800, 600);
+                    return true;
+                }
             }
             else if (keyData == (Keys.Control | Keys.C))
             {
@@ -712,6 +839,23 @@ namespace QuickImageTool
         }
 
         // --- Zoom & Fit Layout ---
+        private double GetFitToWindowScale()
+        {
+            if (!IsBitmapValid(currentImage) || canvasContainer == null) return 1.0;
+            int availW = Math.Max(50, canvasContainer.ClientSize.Width - 16);
+            int availH = Math.Max(50, canvasContainer.ClientSize.Height - 16);
+            double scaleX = (double)availW / currentImage.Width;
+            double scaleY = (double)availH / currentImage.Height;
+            double fitScale = Math.Min(scaleX, scaleY);
+            return (fitScale > 0) ? fitScale : 1.0;
+        }
+
+        private int GetFitZoomPercent()
+        {
+            double fitScale = GetFitToWindowScale();
+            return Math.Max(tbZoom.Minimum, Math.Min(tbZoom.Maximum, (int)Math.Ceiling(fitScale * 100.0)));
+        }
+
         private void PushViewUndoSnapshot()
         {
             Point curScroll = new Point(
@@ -734,7 +878,16 @@ namespace QuickImageTool
 
         private void TbZoom_Scroll(object sender, EventArgs e)
         {
-            ZoomToPercentage(tbZoom.Value, null, null);
+            if (isUpdatingZoomSlider || !IsBitmapValid(currentImage)) return;
+
+            int minZoomPct = GetFitZoomPercent();
+            if (tbZoom.Value <= minZoomPct)
+            {
+                EnableFitToWindow();
+                return;
+            }
+
+            ZoomToPercentage(tbZoom.Value, null, null, true);
         }
 
         private void CanvasArea_MouseWheel(object sender, MouseEventArgs e)
@@ -747,7 +900,19 @@ namespace QuickImageTool
                 hme.Handled = true;
             }
 
-            // Zoom toward crop selection center if selected, otherwise center of image
+            double fitScale = GetFitToWindowScale();
+            int minZoomPct = GetFitZoomPercent();
+
+            // Already at or below full-screen fit and scrolling down: do not zoom smaller
+            if (e.Delta < 0 && (fitToWindow || zoomFactor <= fitScale + 0.001))
+            {
+                if (!fitToWindow)
+                {
+                    EnableFitToWindow();
+                }
+                return;
+            }
+
             double anchorImgX;
             double anchorImgY;
             if (cropImageRect.Width > 0 && cropImageRect.Height > 0)
@@ -761,11 +926,18 @@ namespace QuickImageTool
                 anchorImgY = currentImage.Height / 2.0;
             }
 
-            double currentPct = fitToWindow ? (zoomFactor * 100.0) : tbZoom.Value;
+            double currentPct = fitToWindow ? (fitScale * 100.0) : (zoomFactor * 100.0);
             int step = (e.Delta > 0) ? 15 : -15;
-            int nextPct = Math.Max(tbZoom.Minimum, Math.Min(tbZoom.Maximum, (int)Math.Round(currentPct + step)));
+            int nextPct = (int)Math.Round(currentPct + step);
 
-            ZoomToPercentage(nextPct, anchorImgX, anchorImgY);
+            if (e.Delta < 0 && nextPct <= minZoomPct)
+            {
+                EnableFitToWindow();
+                return;
+            }
+
+            nextPct = Math.Max(minZoomPct, Math.Min(tbZoom.Maximum, nextPct));
+            ZoomToPercentage(nextPct, anchorImgX, anchorImgY, true);
         }
 
         private void ZoomToSelection()
@@ -786,88 +958,110 @@ namespace QuickImageTool
             double centerImgX = cropImageRect.X + cropImageRect.Width / 2.0;
             double centerImgY = cropImageRect.Y + cropImageRect.Height / 2.0;
 
-            ZoomToPercentage(targetPct, centerImgX, centerImgY);
+            ZoomToPercentage(targetPct, centerImgX, centerImgY, false);
             lastActionStatus = string.Format("Zoomed to selection ({0}%).", targetPct);
             UpdateStatusBar();
         }
 
-        private void ZoomToPercentage(int targetPct, double? anchorImgX, double? anchorImgY)
+        private void ZoomToPercentage(int targetPct, double? anchorImgX, double? anchorImgY, bool clampToFitOnZoomOut)
         {
             if (!IsBitmapValid(currentImage)) return;
 
-            fitToWindow = false;
+            int minZoomPct = GetFitZoomPercent();
             int clampedPct = Math.Max(tbZoom.Minimum, Math.Min(tbZoom.Maximum, targetPct));
-            tbZoom.Value = clampedPct;
+
+            if (clampToFitOnZoomOut && clampedPct <= minZoomPct)
+            {
+                EnableFitToWindow();
+                return;
+            }
+
+            fitToWindow = false;
+            SetZoomSliderValue(clampedPct);
             zoomFactor = clampedPct / 100.0;
 
-            UpdateCanvasLayout();
+            UpdateCanvasLayout(false);
 
             if (anchorImgX.HasValue && anchorImgY.HasValue)
             {
                 int curScrollX = -canvasContainer.AutoScrollPosition.X;
                 int curScrollY = -canvasContainer.AutoScrollPosition.Y;
 
-                // Un-scrolled canvas top-left inside canvasContainer
                 double origCanvasLeft = canvas.Left + curScrollX;
                 double origCanvasTop = canvas.Top + curScrollY;
 
                 double anchorNewCanvasX = origCanvasLeft + (anchorImgX.Value * zoomFactor);
                 double anchorNewCanvasY = origCanvasTop + (anchorImgY.Value * zoomFactor);
 
-                double desiredScrollX = anchorNewCanvasX - (canvasContainer.ClientSize.Width / 2.0);
-                double desiredScrollY = anchorNewCanvasY - (canvasContainer.ClientSize.Height / 2.0);
+                int maxScrollX = Math.Max(0, canvas.Right + curScrollX + 8 - canvasContainer.ClientSize.Width);
+                int maxScrollY = Math.Max(0, canvas.Bottom + curScrollY + 8 - canvasContainer.ClientSize.Height);
+
+                int desiredScrollX = (int)Math.Round(anchorNewCanvasX - (canvasContainer.ClientSize.Width / 2.0));
+                int desiredScrollY = (int)Math.Round(anchorNewCanvasY - (canvasContainer.ClientSize.Height / 2.0));
 
                 canvasContainer.AutoScrollPosition = new Point(
-                    Math.Max(0, (int)Math.Round(desiredScrollX)),
-                    Math.Max(0, (int)Math.Round(desiredScrollY))
+                    Math.Max(0, Math.Min(maxScrollX, desiredScrollX)),
+                    Math.Max(0, Math.Min(maxScrollY, desiredScrollY))
                 );
-                canvas.Invalidate();
             }
 
+            canvas.Invalidate();
             UpdateStatusBar();
         }
 
-        private void UpdateCanvasLayout()
+        private void UpdateCanvasLayout(bool invalidateCanvas = true)
         {
             if (!IsBitmapValid(currentImage) || canvasContainer == null) return;
 
-            if (fitToWindow)
+            canvasContainer.SuspendLayout();
+            try
             {
-                canvasContainer.AutoScrollPosition = new Point(0, 0);
+                if (fitToWindow)
+                {
+                    canvasContainer.AutoScrollPosition = new Point(0, 0);
+                }
+
+                double effectiveZoom;
+                if (fitToWindow)
+                {
+                    effectiveZoom = GetFitToWindowScale();
+                    int sliderVal = Math.Max(tbZoom.Minimum, Math.Min(tbZoom.Maximum, (int)Math.Round(effectiveZoom * 100.0)));
+                    SetZoomSliderValue(sliderVal);
+                }
+                else
+                {
+                    effectiveZoom = zoomFactor;
+                }
+
+                lblZoom.Text = "Zoom:";
+                zoomFactor = effectiveZoom;
+
+                int dispW = Math.Max(1, (int)Math.Round(currentImage.Width * effectiveZoom));
+                int dispH = Math.Max(1, (int)Math.Round(currentImage.Height * effectiveZoom));
+
+                EnsureDisplayCache(dispW, dispH);
+
+                if (canvas.Width != dispW || canvas.Height != dispH)
+                {
+                    canvas.Size = new Size(dispW, dispH);
+                }
+
+                int offsetX = Math.Max(8, (canvasContainer.ClientSize.Width - dispW) / 2);
+                int offsetY = Math.Max(8, (canvasContainer.ClientSize.Height - dispH) / 2);
+                if (canvas.Left != offsetX || canvas.Top != offsetY)
+                {
+                    canvas.Location = new Point(offsetX, offsetY);
+                }
+            }
+            finally
+            {
+                canvasContainer.ResumeLayout(true);
             }
 
-            int availW = Math.Max(50, canvasContainer.ClientSize.Width - 16);
-            int availH = Math.Max(50, canvasContainer.ClientSize.Height - 16);
-
-            double effectiveZoom;
-            if (fitToWindow)
+            if (invalidateCanvas)
             {
-                double scaleX = (double)availW / currentImage.Width;
-                double scaleY = (double)availH / currentImage.Height;
-                effectiveZoom = Math.Min(scaleX, scaleY);
-                if (effectiveZoom <= 0) effectiveZoom = 1.0;
-
-                int sliderVal = Math.Max(tbZoom.Minimum, Math.Min(tbZoom.Maximum, (int)Math.Round(effectiveZoom * 100.0)));
-                tbZoom.Value = sliderVal;
+                canvas.Invalidate();
             }
-            else
-            {
-                effectiveZoom = zoomFactor;
-            }
-
-            lblZoom.Text = "Zoom:";
-            zoomFactor = effectiveZoom;
-
-            int dispW = Math.Max(1, (int)Math.Round(currentImage.Width * effectiveZoom));
-            int dispH = Math.Max(1, (int)Math.Round(currentImage.Height * effectiveZoom));
-
-            canvas.Size = new Size(dispW, dispH);
-
-            int offsetX = Math.Max(8, (canvasContainer.ClientSize.Width - dispW) / 2);
-            int offsetY = Math.Max(8, (canvasContainer.ClientSize.Height - dispH) / 2);
-            canvas.Location = new Point(offsetX, offsetY);
-
-            canvas.Invalidate();
         }
 
         private Point CanvasToImage(Point canvasPt)
@@ -891,6 +1085,28 @@ namespace QuickImageTool
                 (int)Math.Round(imgRect.Width * sx),
                 (int)Math.Round(imgRect.Height * sy)
             );
+        }
+
+        private void InvalidateImageRegion(Rectangle imgBounds, int extraPaddingPx = 4)
+        {
+            if (!IsBitmapValid(currentImage) || canvas.Width <= 0 || canvas.Height <= 0) return;
+
+            Rectangle clipped = Rectangle.Intersect(imgBounds, new Rectangle(0, 0, currentImage.Width, currentImage.Height));
+            if (clipped.Width <= 0 || clipped.Height <= 0)
+            {
+                canvas.Invalidate();
+                return;
+            }
+
+            UpdateDisplayCacheRegion(clipped, extraPaddingPx);
+
+            Rectangle disp = ImageToCanvas(clipped);
+            disp.Inflate(extraPaddingPx, extraPaddingPx);
+            disp.Intersect(new Rectangle(0, 0, canvas.Width, canvas.Height));
+            if (disp.Width > 0 && disp.Height > 0)
+            {
+                canvas.Invalidate(disp);
+            }
         }
 
         // --- Image & View Management + Undo ---
@@ -919,6 +1135,8 @@ namespace QuickImageTool
         private void SetImage(Bitmap newImg, bool saveUndo = true, string statusMsg = "Image updated.", bool resetFitAndCenter = false)
         {
             if (!IsBitmapValid(newImg)) return;
+
+            EndActiveStroke();
 
             if (saveUndo && IsBitmapValid(currentImage))
             {
@@ -960,6 +1178,8 @@ namespace QuickImageTool
 
         private void Undo()
         {
+            EndActiveStroke();
+
             if (viewUndoList.Count > 0)
             {
                 int lastViewIdx = viewUndoList.Count - 1;
@@ -969,9 +1189,9 @@ namespace QuickImageTool
                 fitToWindow = prevView.FitToWindow;
                 zoomFactor = prevView.ZoomFactor;
                 int clampedPct = Math.Max(tbZoom.Minimum, Math.Min(tbZoom.Maximum, (int)Math.Round(zoomFactor * 100.0)));
-                tbZoom.Value = clampedPct;
+                SetZoomSliderValue(clampedPct);
 
-                UpdateCanvasLayout();
+                UpdateCanvasLayout(false);
                 if (!fitToWindow)
                 {
                     canvasContainer.AutoScrollPosition = prevView.ScrollPos;
@@ -1014,7 +1234,7 @@ namespace QuickImageTool
                 : "Sel: None";
 
             lblStatus.Text = string.Format(
-                "{0} | {1}x{2}px (AR {3:0.##}) | Zoom: {4} | Mode: {5} | {6} | Undo: {7}/{8} | ^C ^V ^O ^S ^Z F C D S Enter Esc",
+                "{0} | {1}x{2}px (AR {3:0.##}) | Zoom: {4} | Mode: {5} | {6} | Undo: {7}/{8} | ^N ^C ^V ^O ^S ^Z F C D S Enter Esc",
                 lastActionStatus,
                 currentImage.Width,
                 currentImage.Height,
@@ -1203,6 +1423,7 @@ namespace QuickImageTool
         // --- Left-Mouse Crop/Draw & Right-Mouse Move/Crop-Confirm ---
         private void SetMode(ToolMode mode)
         {
+            EndActiveStroke();
             currentMode = mode;
             cropImageRect = Rectangle.Empty;
             canvas.Cursor = (mode == ToolMode.Draw) ? Cursors.Cross : Cursors.Default;
@@ -1238,26 +1459,36 @@ namespace QuickImageTool
             {
                 if (currentMode == ToolMode.Draw)
                 {
+                    EndActiveStroke();
                     isDrawing = true;
                     PushUndoSnapshot(currentImage);
                     lastImagePos = CanvasToImage(e.Location);
 
-                    using (Graphics g = Graphics.FromImage(currentImage))
+                    float size = (float)numBrushSize.Value;
+                    activeDrawGraphics = Graphics.FromImage(currentImage);
+                    activeDrawGraphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    activeDrawPen = new Pen(drawColor, size)
+                    {
+                        StartCap = LineCap.Round,
+                        EndCap = LineCap.Round,
+                        LineJoin = LineJoin.Round
+                    };
+
                     using (SolidBrush b = new SolidBrush(drawColor))
                     {
-                        float size = (float)numBrushSize.Value;
-                        g.SmoothingMode = SmoothingMode.AntiAlias;
-                        g.FillEllipse(b, lastImagePos.X - size / 2f, lastImagePos.Y - size / 2f, size, size);
+                        activeDrawGraphics.FillEllipse(b, lastImagePos.X - size / 2f, lastImagePos.Y - size / 2f, size, size);
                     }
+
+                    int r = (int)Math.Ceiling(size) + 2;
+                    InvalidateImageRegion(new Rectangle(lastImagePos.X - r, lastImagePos.Y - r, r * 2, r * 2), 6);
                     lastActionStatus = "Drew stroke.";
-                    canvas.Invalidate();
                     UpdateStatusBar();
                 }
                 else
                 {
                     isCroppingDrag = true;
                     didCropDragMove = false;
-                    leftDownScreenPos = Control.MousePosition;
+                    leftDownScreenPos = e.Location;
                     cropStartImagePos = CanvasToImage(e.Location);
                 }
             }
@@ -1265,7 +1496,8 @@ namespace QuickImageTool
             {
                 isPanning = true;
                 didPanMove = false;
-                panStartScreenPos = Control.MousePosition;
+                lastPanMoveTick = 0;
+                panStartScreenPos = canvasContainer.PointToClient(canvas.PointToScreen(e.Location));
                 panStartScrollX = -canvasContainer.AutoScrollPosition.X;
                 panStartScrollY = -canvasContainer.AutoScrollPosition.Y;
                 canvas.Cursor = Cursors.SizeAll;
@@ -1278,39 +1510,48 @@ namespace QuickImageTool
 
             if (isPanning && (e.Button & MouseButtons.Right) == MouseButtons.Right)
             {
-                Point curScreen = Control.MousePosition;
-                int dx = curScreen.X - panStartScreenPos.X;
-                int dy = curScreen.Y - panStartScreenPos.Y;
+                Point curContainerPt = canvasContainer.PointToClient(canvas.PointToScreen(e.Location));
+                int dx = curContainerPt.X - panStartScreenPos.X;
+                int dy = curContainerPt.Y - panStartScreenPos.Y;
 
                 if (Math.Abs(dx) > 3 || Math.Abs(dy) > 3)
                 {
                     didPanMove = true;
                 }
 
-                canvasContainer.AutoScrollPosition = new Point(
-                    Math.Max(0, panStartScrollX - dx),
-                    Math.Max(0, panStartScrollY - dy)
-                );
+                int now = Environment.TickCount;
+                if (unchecked(now - lastPanMoveTick) < 12) return;
+                lastPanMoveTick = now;
+
+                int maxX = Math.Max(0, canvasContainer.HorizontalScroll.Maximum - canvasContainer.HorizontalScroll.LargeChange + 1);
+                int maxY = Math.Max(0, canvasContainer.VerticalScroll.Maximum - canvasContainer.VerticalScroll.LargeChange + 1);
+                int nextX = Math.Max(0, Math.Min(maxX, panStartScrollX - dx));
+                int nextY = Math.Max(0, Math.Min(maxY, panStartScrollY - dy));
+
+                if (-canvasContainer.AutoScrollPosition.X != nextX || -canvasContainer.AutoScrollPosition.Y != nextY)
+                {
+                    canvasContainer.AutoScrollPosition = new Point(nextX, nextY);
+                }
             }
-            else if (isDrawing && (e.Button & MouseButtons.Left) == MouseButtons.Left)
+            else if (isDrawing && (e.Button & MouseButtons.Left) == MouseButtons.Left && activeDrawGraphics != null && activeDrawPen != null)
             {
                 Point imgPt = CanvasToImage(e.Location);
-                using (Graphics g = Graphics.FromImage(currentImage))
-                using (Pen p = new Pen(drawColor, (float)numBrushSize.Value))
-                {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    p.StartCap = LineCap.Round;
-                    p.EndCap = LineCap.Round;
-                    p.LineJoin = LineJoin.Round;
-                    g.DrawLine(p, lastImagePos, imgPt);
-                }
+                if (imgPt == lastImagePos) return;
+
+                activeDrawGraphics.DrawLine(activeDrawPen, lastImagePos, imgPt);
+
+                int pad = (int)Math.Ceiling(activeDrawPen.Width) + 3;
+                int minX = Math.Min(lastImagePos.X, imgPt.X) - pad;
+                int minY = Math.Min(lastImagePos.Y, imgPt.Y) - pad;
+                int maxX = Math.Max(lastImagePos.X, imgPt.X) + pad;
+                int maxY = Math.Max(lastImagePos.Y, imgPt.Y) + pad;
+
                 lastImagePos = imgPt;
-                canvas.Invalidate();
+                InvalidateImageRegion(new Rectangle(minX, minY, maxX - minX, maxY - minY), 6);
             }
             else if (isCroppingDrag && (e.Button & MouseButtons.Left) == MouseButtons.Left)
             {
-                Point curScreen = Control.MousePosition;
-                if (Math.Abs(curScreen.X - leftDownScreenPos.X) > 3 || Math.Abs(curScreen.Y - leftDownScreenPos.Y) > 3)
+                if (Math.Abs(e.X - leftDownScreenPos.X) > 3 || Math.Abs(e.Y - leftDownScreenPos.Y) > 3)
                 {
                     didCropDragMove = true;
                 }
@@ -1325,7 +1566,6 @@ namespace QuickImageTool
 
                     cropImageRect = new Rectangle(x, y, w, h);
                     canvas.Invalidate();
-                    UpdateStatusBar();
                 }
             }
         }
@@ -1336,7 +1576,7 @@ namespace QuickImageTool
             {
                 bool wasCroppingDrag = isCroppingDrag;
                 bool wasDragMove = didCropDragMove;
-                isDrawing = false;
+                EndActiveStroke();
                 isCroppingDrag = false;
                 didCropDragMove = false;
                 canvas.Cursor = (currentMode == ToolMode.Draw) ? Cursors.Cross : Cursors.Default;
@@ -1380,7 +1620,7 @@ namespace QuickImageTool
             if (!canvas.Capture)
             {
                 isPanning = false;
-                isDrawing = false;
+                EndActiveStroke();
                 isCroppingDrag = false;
                 didCropDragMove = false;
                 canvas.Cursor = (currentMode == ToolMode.Draw) ? Cursors.Cross : Cursors.Default;
@@ -1391,16 +1631,39 @@ namespace QuickImageTool
         {
             if (!IsBitmapValid(currentImage)) return;
 
+            EnsureDisplayCache(canvas.Width, canvas.Height);
+            if (scaledDisplayCache != null)
+            {
+                Rectangle clip = e.ClipRectangle;
+                clip.Intersect(new Rectangle(0, 0, scaledDisplayCache.Width, scaledDisplayCache.Height));
+                if (clip.Width > 0 && clip.Height > 0)
+                {
+                    e.Graphics.CompositingMode = CompositingMode.SourceCopy;
+                    e.Graphics.DrawImage(scaledDisplayCache, clip, clip, GraphicsUnit.Pixel);
+                }
+            }
+
             if (cropImageRect.Width > 0 && cropImageRect.Height > 0)
             {
                 Rectangle dispRect = ImageToCanvas(cropImageRect);
                 if (dispRect.Width <= 0 || dispRect.Height <= 0) return;
 
+                int right = Math.Min(canvas.Width, dispRect.Right);
+                int bottom = Math.Min(canvas.Height, dispRect.Bottom);
+                int left = Math.Max(0, dispRect.Left);
+                int top = Math.Max(0, dispRect.Top);
+
+                e.Graphics.CompositingMode = CompositingMode.SourceOver;
                 using (SolidBrush dimBrush = new SolidBrush(Color.FromArgb(110, 0, 0, 0)))
-                using (Region outside = new Region(new Rectangle(0, 0, canvas.Width, canvas.Height)))
                 {
-                    outside.Exclude(dispRect);
-                    e.Graphics.FillRegion(dimBrush, outside);
+                    if (top > 0)
+                        e.Graphics.FillRectangle(dimBrush, 0, 0, canvas.Width, top);
+                    if (bottom < canvas.Height)
+                        e.Graphics.FillRectangle(dimBrush, 0, bottom, canvas.Width, canvas.Height - bottom);
+                    if (left > 0 && bottom > top)
+                        e.Graphics.FillRectangle(dimBrush, 0, top, left, bottom - top);
+                    if (right < canvas.Width && bottom > top)
+                        e.Graphics.FillRectangle(dimBrush, right, top, canvas.Width - right, bottom - top);
                 }
 
                 using (Pen borderPen = new Pen(Color.White, 1.5f) { DashStyle = DashStyle.Dash })
