@@ -2,6 +2,9 @@
 
 A lightweight single-file image grabber, cropper, resizer, and basic drawing tool for Windows that compiles directly with csc.exe and starts maximized on launch.
 
+<img width="1477" height="936" alt="image" src="https://github.com/user-attachments/assets/323ced95-0e81-481f-9949-9c6e2b21806c" />
+
+
 Features
 Captures all connected screens automatically on startup.
 
