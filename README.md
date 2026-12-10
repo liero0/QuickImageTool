@@ -1,2 +1,37 @@
 # QuickImageTool
-Lightweight single-file C# Windows Forms image capture, cropping, resizing, and annotation utility targeting .NET Framework 4.0 (csc.exe), starting maximized with multi-monitor screenshot capture and bounded undo history. 
+
+A lightweight single-file image grabber, cropper, resizer, and basic drawing tool for Windows that compiles directly with csc.exe and starts maximized on launch.
+
+Features
+Captures all connected screens automatically on startup.
+
+Cropping and selection workflow: drag to select, left-click inside a selection to zoom into it, left-click outside to clear the selection, or right-click inside to crop.
+
+Freehand drawing with adjustable brush size and color selection.
+
+Resizing with locked aspect ratio (W and H boxes up to 50,000 px) plus a one-click 75% scale button.
+
+Zoom slider, mouse-wheel zoom, fit-to-screen button, right-drag panning, and undo for both image edits and zoom/view changes (up to 10 steps).
+
+File and clipboard support: open, save (PNG, JPG, BMP), copy, and paste images.
+
+Usage
+Compile with your .ico file (for example paint.ico or paint_small.ico):
+
+C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /target:winexe /win32icon:paint.ico /out:QuickImageTool.exe QuickImageTool.cs
+
+Run QuickImageTool.exe—it opens maximized with all monitors captured and ready to crop, annotate, resize, copy, or save.
+
+Drag to select; left-click inside a selection to zoom into it, left-click outside to drop it, or right-click inside to crop; right-drag to pan.
+
+Hotkeys:
+Ctrl+O: Open image
+Ctrl+S: Save image
+Ctrl+C / Ctrl+V: Copy / Paste image
+Ctrl+Z: Undo view or edit
+C: Crop mode
+D: Draw mode
+S: Scale to 75%
+F: Fit to screen
+Enter: Apply custom resize (in W/H)
+Esc: Close program
