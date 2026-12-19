@@ -45,6 +45,7 @@ namespace QuickImageTool
             Copy,
             Paste,
             Undo,
+            Capture,
             Scale75,
             Fit
         }
@@ -368,6 +369,13 @@ namespace QuickImageTool
                             }
                             break;
 
+                        case IconKind.Capture:
+                            g.FillRectangle(darkPen.Brush, 1, 4, 14, 10);
+                            g.FillRectangle(accentBrush, 4, 2, 4, 2);
+                            g.FillEllipse(paperBrush, 5, 6, 6, 6);
+                            g.DrawEllipse(accentPen, 5, 6, 6, 6);
+                            break;
+
                         case IconKind.Scale75:
                             g.DrawRectangle(accentPen, 2, 2, 12, 12);
                             g.FillRectangle(accentBrush, 2, 5, 9, 9);
@@ -427,7 +435,7 @@ namespace QuickImageTool
             int yCtrl = 9;
             int yText = 13;
 
-            // 0. Compact Icon-Only File, Clipboard & Undo Buttons
+            // 0. Compact Icon-Only File, Clipboard, Undo & Capture Buttons
             CreateButton("", "New Blank Image (Ctrl+N)", IconKind.New, x, yCtrl - 1, 26, 26, (s, e) => CreateBlankImage(800, 600));
             x += 29;
             CreateButton("", "Open Image (Ctrl+O)", IconKind.Open, x, yCtrl - 1, 26, 26, (s, e) => OpenImage());
@@ -439,6 +447,8 @@ namespace QuickImageTool
             CreateButton("", "Paste from Clipboard (Ctrl+V)", IconKind.Paste, x, yCtrl - 1, 26, 26, (s, e) => PasteFromClipboard());
             x += 29;
             CreateButton("", "Undo (Ctrl+Z)", IconKind.Undo, x, yCtrl - 1, 26, 26, (s, e) => Undo());
+            x += 29;
+            CreateButton("", "Take Screenshot (Ctrl+Enter)", IconKind.Capture, x, yCtrl - 1, 26, 26, (s, e) => RetakeScreenshot());
             x += 34;
 
             AddSeparator(x - 4);
