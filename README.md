@@ -2,10 +2,11 @@
 
 A lightweight single-file image grabber, cropper, resizer, and basic drawing tool for Windows that compiles directly with csc.exe and starts maximized on launch.
 
-<img width="1477" height="936" alt="image" src="https://github.com/user-attachments/assets/323ced95-0e81-481f-9949-9c6e2b21806c" />
+<img width="1920" height="1200" alt="image" src="https://github.com/user-attachments/assets/f35b7688-5819-4ae6-b0ae-8f3cbbc37522" />
 
 
-Features
+**Features**
+
 Captures all connected screens automatically on startup.
 
 Cropping and selection workflow: drag to select, left-click inside a selection to zoom into it, left-click outside to clear the selection, or right-click inside to crop.
@@ -18,12 +19,14 @@ Zoom slider, mouse-wheel zoom, fit-to-screen button, right-drag panning, and und
 
 File and clipboard support: open, save (PNG, JPG, BMP), copy, and paste images.
 
-Usage
+**Usage**
+
 Compile with your .ico file (for example paint.ico or paint_small.ico):
 
-C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /target:winexe /win32icon:paint.ico /out:QuickImageTool.exe QuickImageTool.cs
+**C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /target:winexe /win32icon:paint.ico /out:QuickImageTool.exe QuickImageTool.cs
+**
 
-Run QuickImageTool.exe—it opens maximized with all monitors captured and ready to crop, annotate, resize, copy, or save.
+Run QuickImageTool.exe — it opens maximized with all monitors captured and ready to crop, annotate, resize, copy, or save.
 
 Drag to select; left-click inside a selection to zoom into it, left-click outside to drop it, or right-click inside to crop; right-drag to pan.
 
