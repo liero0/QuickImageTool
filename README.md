@@ -30,8 +30,11 @@ Drag to select; left-click inside a selection to zoom into it, left-click outsid
 Hotkeys:
 Ctrl+O: Open image
 Ctrl+S: Save image
-Ctrl+C / Ctrl+V: Copy / Paste image
+Ctrl+C: Copy the image (from selected area)
+Ctrl+V: Paste image from clipboard
 Ctrl+Z: Undo view or edit
+Ctrl+Y: Crop the selection
+Ctrl+Enter: Take a new screenshot
 C: Crop mode
 D: Draw mode
 S: Scale to 75%
