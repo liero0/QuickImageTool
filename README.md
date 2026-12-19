@@ -27,17 +27,30 @@ Run QuickImageTool.exe—it opens maximized with all monitors captured and ready
 
 Drag to select; left-click inside a selection to zoom into it, left-click outside to drop it, or right-click inside to crop; right-drag to pan.
 
-Hotkeys:
+**Hotkeys:**
+
 Ctrl+O: Open image
+
 Ctrl+S: Save image
+
 Ctrl+C: Copy the image (from selected area)
+
 Ctrl+V: Paste image from clipboard
+
 Ctrl+Z: Undo view or edit
+
 Ctrl+Y: Crop the selection
+
 Ctrl+Enter: Take a new screenshot
+
 C: Crop mode
+
 D: Draw mode
+
 S: Scale to 75%
+
 F: Fit to screen
+
 Enter: Apply custom resize (in W/H)
+
 Esc: Close program
