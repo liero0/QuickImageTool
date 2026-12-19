@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace QuickImageTool
@@ -229,6 +230,37 @@ namespace QuickImageTool
             }
         }
 
+        private void RetakeScreenshot()
+        {
+            FormWindowState prevState = this.WindowState;
+            EndActiveStroke();
+
+            this.WindowState = FormWindowState.Minimized;
+            this.Refresh();
+            Application.DoEvents();
+            Thread.Sleep(250);
+            Application.DoEvents();
+
+            Bitmap shot = CaptureAllScreens();
+
+            this.WindowState = (prevState == FormWindowState.Minimized) ? FormWindowState.Maximized : prevState;
+            this.Activate();
+            Application.DoEvents();
+
+            if (IsBitmapValid(shot))
+            {
+                using (shot)
+                {
+                    SetImage(shot, true, "Captured new screenshot.", true);
+                }
+            }
+            else
+            {
+                lastActionStatus = "Screenshot capture failed.";
+                UpdateStatusBar();
+            }
+        }
+
         private Bitmap CaptureAllScreens()
         {
             try
@@ -402,7 +434,7 @@ namespace QuickImageTool
             x += 29;
             CreateButton("", "Save Image (Ctrl+S)", IconKind.Save, x, yCtrl - 1, 26, 26, (s, e) => SaveImage());
             x += 29;
-            CreateButton("", "Copy to Clipboard (Ctrl+C)", IconKind.Copy, x, yCtrl - 1, 26, 26, (s, e) => CopyToClipboard());
+            CreateButton("", "Copy Selection or Image (Ctrl+C)", IconKind.Copy, x, yCtrl - 1, 26, 26, (s, e) => CopyToClipboard());
             x += 29;
             CreateButton("", "Paste from Clipboard (Ctrl+V)", IconKind.Paste, x, yCtrl - 1, 26, 26, (s, e) => PasteFromClipboard());
             x += 29;
@@ -416,7 +448,7 @@ namespace QuickImageTool
             int rbCropW = MeasureLabelWidth("Crop", uiFont, 28);
             rbCrop = new RadioButton { Text = "Crop", Location = new Point(x, yText - 2), Width = rbCropW, Height = 22, Checked = true };
             rbCrop.CheckedChanged += (s, e) => { if (rbCrop.Checked) SetMode(ToolMode.Crop); };
-            buttonToolTip.SetToolTip(rbCrop, "Crop / Select Mode (C)");
+            buttonToolTip.SetToolTip(rbCrop, "Crop / Select Mode (C) — Ctrl+Y crops selection");
             toolPanel.Controls.Add(rbCrop);
             x += rbCropW + 6;
 
@@ -745,7 +777,15 @@ namespace QuickImageTool
         {
             bool editingNumber = (this.ActiveControl is NumericUpDown);
 
-            if (keyData == Keys.Escape)
+            if (keyData == (Keys.Control | Keys.Enter))
+            {
+                if (!editingNumber)
+                {
+                    RetakeScreenshot();
+                    return true;
+                }
+            }
+            else if (keyData == Keys.Escape)
             {
                 this.Close();
                 return true;
@@ -755,6 +795,17 @@ namespace QuickImageTool
                 if (!editingNumber)
                 {
                     CreateBlankImage(800, 600);
+                    return true;
+                }
+            }
+            else if (keyData == (Keys.Control | Keys.Y))
+            {
+                if (!editingNumber)
+                {
+                    if (cropImageRect.Width > 0 && cropImageRect.Height > 0)
+                    {
+                        ApplyCrop();
+                    }
                     return true;
                 }
             }
@@ -1230,11 +1281,11 @@ namespace QuickImageTool
             int zoomPct = (int)Math.Round(zoomFactor * 100.0);
             string zoomText = fitToWindow ? string.Format("Fit ({0}%)", zoomPct) : string.Format("{0}%", zoomPct);
             string cropInfo = (cropImageRect.Width > 0 && cropImageRect.Height > 0)
-                ? string.Format("Sel: {0}x{1} (L-click zoom, outside L-click drop, R-click crop)", cropImageRect.Width, cropImageRect.Height)
+                ? string.Format("Sel: {0}x{1} (L-click zoom, outside L-click drop, R-click/^Y crop, ^C copy)", cropImageRect.Width, cropImageRect.Height)
                 : "Sel: None";
 
             lblStatus.Text = string.Format(
-                "{0} | {1}x{2}px (AR {3:0.##}) | Zoom: {4} | Mode: {5} | {6} | Undo: {7}/{8} | ^N ^C ^V ^O ^S ^Z F C D S Enter Esc",
+                "{0} | {1}x{2}px (AR {3:0.##}) | Zoom: {4} | Mode: {5} | {6} | Undo: {7}/{8} | ^N ^Y ^C ^V ^O ^S ^Z ^Enter F C D S Enter Esc",
                 lastActionStatus,
                 currentImage.Width,
                 currentImage.Height,
@@ -1276,14 +1327,35 @@ namespace QuickImageTool
 
             try
             {
-                Bitmap copyBmp = new Bitmap(currentImage.Width, currentImage.Height, PixelFormat.Format32bppArgb);
+                Bitmap source = currentImage;
+                string status = "Copied to clipboard.";
+
+                if (cropImageRect.Width > 0 && cropImageRect.Height > 0)
+                {
+                    Rectangle validRect = Rectangle.Intersect(
+                        cropImageRect,
+                        new Rectangle(0, 0, currentImage.Width, currentImage.Height)
+                    );
+                    if (validRect.Width > 0 && validRect.Height > 0)
+                    {
+                        source = currentImage.Clone(validRect, PixelFormat.Format32bppArgb);
+                        status = string.Format("Copied selection ({0}x{1}) to clipboard.", validRect.Width, validRect.Height);
+                    }
+                }
+
+                Bitmap copyBmp = new Bitmap(source.Width, source.Height, PixelFormat.Format32bppArgb);
                 using (Graphics g = Graphics.FromImage(copyBmp))
                 {
-                    g.DrawImage(currentImage, 0, 0, currentImage.Width, currentImage.Height);
+                    g.DrawImage(source, 0, 0, source.Width, source.Height);
+                }
+
+                if (!Object.ReferenceEquals(source, currentImage))
+                {
+                    source.Dispose();
                 }
 
                 Clipboard.SetDataObject(copyBmp, true);
-                lastActionStatus = "Copied to clipboard.";
+                lastActionStatus = status;
                 UpdateStatusBar();
             }
             catch (Exception ex)
@@ -1429,8 +1501,8 @@ namespace QuickImageTool
             canvas.Cursor = (mode == ToolMode.Draw) ? Cursors.Cross : Cursors.Default;
             canvas.Invalidate();
             lastActionStatus = (mode == ToolMode.Crop)
-                ? "L-drag select, L-click sel to zoom, L-click outside to drop, R-click crop"
-                : "L-drag draw, L-click sel to zoom, L-click outside to drop, R-click crop";
+                ? "L-drag select, L-click sel to zoom, L-click outside to drop, R-click/^Y crop, ^C copy"
+                : "L-drag draw, L-click sel to zoom, L-click outside to drop, R-click/^Y crop, ^C copy";
             UpdateStatusBar();
         }
 
